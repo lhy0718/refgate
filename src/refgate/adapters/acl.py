@@ -9,7 +9,7 @@ from refgate.bibtex import parse_bibtex_entry, sha256_text
 from refgate.models import AuthorityRecord, BibtexRecord, CandidateRecord, PaperQuery
 from refgate.resolver import title_match_supported
 
-from .base import ExportEndpoint
+from .base import ExportEndpoint, fetch_with_retry
 from .crossref import CrossrefAdapter
 from .official_html import meta_content, meta_contents
 
@@ -37,9 +37,13 @@ def acl_record_url_from_doi(doi: str) -> str | None:
     return f"{ACL_BASE_URL}/{acl_id}/" if acl_id else None
 
 
-def _url_fetcher(url: str) -> str:
-    with urlopen(url, timeout=20) as response:
+def _fetch_once(url: str) -> str:
+    with urlopen(url, timeout=30) as response:
         return response.read().decode("utf-8")
+
+
+def _url_fetcher(url: str) -> str:
+    return fetch_with_retry(lambda: _fetch_once(url))
 
 
 def candidate_from_acl_html(url: str, html: str) -> CandidateRecord:

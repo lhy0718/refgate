@@ -30,6 +30,16 @@ def _phase_status_lines(issues: list[AuditIssue]) -> list[str]:
     return lines
 
 
+def _issue_line(issue: AuditIssue) -> str:
+    key = f" `{issue.citation_key}`" if issue.citation_key else ""
+    line = f"- `{issue.code}`{key}: {issue.message}"
+    if not issue.citation_key and issue.evidence:
+        evidence = ", ".join(f"`{item}`" for item in issue.evidence if str(item) not in issue.message)
+        if evidence:
+            line += f" ({evidence})"
+    return line
+
+
 def _generic_issue_message(issue: AuditIssue) -> str:
     if issue.code == "CLAIM_NOT_CHECKED":
         return "Claims are not marked checked."
@@ -105,22 +115,19 @@ def render_markdown_report(
     ]
     if blocking:
         for issue in blocking:
-            key = f" `{issue.citation_key}`" if issue.citation_key else ""
-            lines.append(f"- `{issue.code}`{key}: {issue.message}")
+            lines.append(_issue_line(issue))
     else:
         lines.append("- None")
     lines.extend(["", "## Warnings", ""])
     if warnings:
         for issue in warnings:
-            key = f" `{issue.citation_key}`" if issue.citation_key else ""
-            lines.append(f"- `{issue.code}`{key}: {issue.message}")
+            lines.append(_issue_line(issue))
     else:
         lines.append("- None")
     lines.extend(["", "## Accepted Provenance Notes", ""])
     if accepted_provenance_notes:
         for issue in accepted_provenance_notes:
-            key = f" `{issue.citation_key}`" if issue.citation_key else ""
-            lines.append(f"- `{issue.code}`{key}: {issue.message}")
+            lines.append(_issue_line(issue))
     else:
         lines.append("- None")
     lines.extend(["", "## Verified Official BibTeX", ""])

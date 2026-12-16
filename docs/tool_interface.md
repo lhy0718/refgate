@@ -427,7 +427,9 @@ single-citation retry instead of letting agents treat a partial suite as
 reviewed.
 Use `--prefer-cache` with reviewed cache records to reduce repeated live calls;
 `--min-interval-seconds`, `--retry`, and `--retry-after-seconds` provide basic
-rate-limit backoff.
+rate-limit backoff. Independently, every adapter's live fetcher retries
+timeouts, dropped connections, HTTP 429 and 5xx up to three times with
+exponential backoff; arXiv uses a 45 s timeout and a 3 s base backoff.
 `claim-source-check` suggestions include lexical overlap score, claim coverage,
 matched terms, missing terms, and source locations that preserve PDF page labels
 when the source text extractor emits page markers.

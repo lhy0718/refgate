@@ -7,6 +7,7 @@ from urllib.request import urlopen
 import json
 
 from refgate.auth import append_query_param, crossref_mailto
+from refgate.adapters.base import fetch_with_retry
 from refgate.models import AuthorityRecord, CandidateRecord, PaperQuery
 from refgate.resolver import title_match_kind
 
@@ -14,10 +15,14 @@ from refgate.resolver import title_match_kind
 CROSSREF_API_URL = "https://api.crossref.org/works"
 
 
-def _url_fetcher(url: str) -> str:
+def _fetch_once(url: str) -> str:
     url = append_query_param(url, "mailto", crossref_mailto())
-    with urlopen(url, timeout=20) as response:
+    with urlopen(url, timeout=30) as response:
         return response.read().decode("utf-8")
+
+
+def _url_fetcher(url: str) -> str:
+    return fetch_with_retry(lambda: _fetch_once(url))
 
 
 def _first(value: Any) -> Any:

@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from .assist import build_resolver_assist
 from .audit import audit_bibliography_result
-from .bootstrap import bootstrap_paper
+from .bootstrap import bootstrap_paper, refresh_starter_lock_entries
 from .claim_audit import (
     _row_citation_keys,
     audit_claims_table,
@@ -51,6 +51,9 @@ def summarize_citation_keys(citation_keys: list[str]) -> dict[str, Any]:
     }
 
 
+EVIDENCE_SAMPLE_LIMIT = 10
+
+
 def summarize_issues(issues: list[Any]) -> list[dict[str, Any]]:
     summaries: dict[tuple[str, str], dict[str, Any]] = {}
     for issue in issues:
@@ -68,6 +71,13 @@ def summarize_issues(issues: list[Any]) -> list[dict[str, Any]]:
         summary["count"] += 1
         if issue.citation_key and issue.citation_key not in summary["citation_keys"]:
             summary["citation_keys"].append(issue.citation_key)
+        elif not issue.citation_key and issue.evidence:
+            # Issues without a citation key (missing TeX include, missing
+            # source map, ...) are only actionable with their evidence.
+            evidence = " | ".join(str(item) for item in issue.evidence)
+            samples = summary.setdefault("evidence_sample", [])
+            if evidence not in samples and len(samples) < EVIDENCE_SAMPLE_LIMIT:
+                samples.append(evidence)
     for summary in summaries.values():
         key_summary = summarize_citation_keys(summary.pop("citation_keys"))
         summary.update(key_summary)
@@ -1019,6 +1029,14 @@ def run_paper_audit(
     )
 
     created: dict[str, Any] = {}
+    if lock_path.exists():
+        # A starter lock is a bootstrap copy of the .bib. After the .bib is
+        # edited, comparing the two only reports that the copy is stale, not
+        # that the bibliography is wrong, so refresh the starter entries.
+        # Entries with resolved provenance are never touched here.
+        starter_refresh = refresh_starter_lock_entries(bib_path, lock_path)
+        if starter_refresh["changed"]:
+            created["starter_lock_refresh"] = starter_refresh
     if not lock_path.exists():
         created["bootstrap"] = bootstrap_paper(
             tex_path,
@@ -1027,6 +1045,7 @@ def run_paper_audit(
             claims_path,
             project=project,
             extra_tex=extra_tex_paths,
+            submission=submission,
         )
     elif not claims_path.exists():
         # Bootstrapping rewrites the lockfile from the .bib, discarding every
@@ -1101,7 +1120,14 @@ def run_paper_audit(
     accepted_provenance_notes = bibliography_audit.accepted_provenance_notes
     issues = list(bibliography_audit.issues)
     issues.extend(tex_document.issues)
-    issues.extend(audit_tex_bib_consistency(tex_text, bib_text, submission=submission))
+    issues.extend(
+        audit_tex_bib_consistency(
+            tex_text,
+            bib_text,
+            submission=submission,
+            require_all_cited=bool((lockfile.audit_policy or {}).get("require_all_bib_entries_cited", False)),
+        )
+    )
     issues.extend(audit_claims_table(claims_path, submission=submission))
     reviewed_contexts = {
         (row.get("claim_text", "").strip(), key)

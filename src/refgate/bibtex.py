@@ -5,6 +5,7 @@ import json
 import re
 import unicodedata
 from collections.abc import Iterator
+from typing import Any
 
 
 ENTRY_RE = re.compile(r"@\s*(?P<type>\w+)\s*\{\s*(?P<key>[^,\s]+)\s*,(?P<body>.*)\}\s*$", re.DOTALL)
@@ -259,3 +260,39 @@ def parse_bibtex_file(text: str) -> dict[str, dict[str, str]]:
         entry = normalize_bibtex_fields(entry)
         parsed[entry["citation_key"]] = entry
     return parsed
+
+
+_ARXIV_ID_PATTERN = r"(?P<id>\d{4}\.\d{4,5}(?:v\d+)?|[A-Za-z.-]+/\d{7}(?:v\d+)?)"
+
+
+def arxiv_id_from_bib_fields(fields: dict[str, Any]) -> str | None:
+    """Return the arXiv identifier a BibTeX entry carries, if any.
+
+    BibTeX writes it in several places: ``eprint`` (with ``archivePrefix``),
+    an arxiv.org URL, a DataCite DOI ``10.48550/arXiv.<id>``, or a
+    ``journal``/``howpublished`` string such as ``arXiv preprint arXiv:<id>``.
+    """
+    eprint = str(fields.get("eprint") or "").strip()
+    archive = str(fields.get("archiveprefix") or fields.get("eprinttype") or "").strip().lower()
+    if eprint and (not archive or archive == "arxiv"):
+        match = re.search(_ARXIV_ID_PATTERN, eprint)
+        if match:
+            return match.group("id")
+    url = str(fields.get("url") or "")
+    match = re.search(r"arxiv\.org/(?:abs|pdf)/" + _ARXIV_ID_PATTERN, url, flags=re.IGNORECASE)
+    if match:
+        return match.group("id").removesuffix(".pdf")
+    doi = str(fields.get("doi") or "")
+    match = re.search(r"10\.48550/arxiv\." + _ARXIV_ID_PATTERN, doi, flags=re.IGNORECASE)
+    if match:
+        return match.group("id")
+    if str(fields.get("journal") or "").strip().lower() == "corr":
+        match = re.search(r"abs/" + _ARXIV_ID_PATTERN, str(fields.get("volume") or ""))
+        if match:
+            return match.group("id")
+    for name in ("journal", "howpublished", "note", "booktitle", "publisher"):
+        value = str(fields.get(name) or "")
+        match = re.search(r"arxiv(?:\s+preprint)?\s*(?:arxiv)?\s*:?\s*" + _ARXIV_ID_PATTERN, value, flags=re.IGNORECASE)
+        if match:
+            return match.group("id")
+    return None

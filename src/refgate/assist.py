@@ -4,7 +4,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .lockfile import load_lockfile
+from .bibtex import arxiv_id_from_bib_fields
+from .lockfile import is_starter_lock_entry, load_lockfile
 from .models import LockEntry, PaperQuery
 
 
@@ -95,6 +96,27 @@ def source_commands(sources: list[str]) -> list[dict[str, str]]:
     return commands
 
 
+def lock_entry_arxiv_id(entry: LockEntry) -> str | None:
+    """Return the arXiv id recorded for a lock entry.
+
+    Starter (bootstrap-only) entries from older Refgate versions only copied
+    ``eprint``; for them the id can also sit in the URL, DOI or venue string
+    that bootstrap copied from the BibTeX entry.
+    """
+    record = entry.record
+    if record.get("arxiv_id"):
+        return str(record["arxiv_id"])
+    if not is_starter_lock_entry(entry):
+        return None
+    return arxiv_id_from_bib_fields(
+        {
+            "url": record.get("url"),
+            "doi": record.get("doi"),
+            "journal": record.get("venue"),
+        }
+    )
+
+
 def query_from_lock_entry(entry: LockEntry) -> PaperQuery:
     record = entry.record
     title = (record.get("title") or entry.short_title or entry.citation_key).strip()
@@ -116,7 +138,7 @@ def query_from_lock_entry(entry: LockEntry) -> PaperQuery:
         authors=authors,
         year=year,
         doi=record.get("doi") or None,
-        arxiv_id=record.get("arxiv_id") or None,
+        arxiv_id=lock_entry_arxiv_id(entry),
         preferred_venues=preferred_venues,
     )
 

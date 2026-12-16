@@ -1,16 +1,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 
+from .assist import lock_entry_arxiv_id
 from .bibtex import (
+    arxiv_id_from_bib_fields,
     bibtex_entries_semantically_equal,
     parse_bibtex_file,
     sha256_text,
     split_bibtex_entries,
 )
+from .lockfile import is_starter_lock_entry
 from .models import AuditIssue, Lockfile
 from .official_origin import origin_audit_issues
 from .resolver import normalize_author, normalize_title
+
+
+def normalize_arxiv_base(arxiv_id: str) -> str:
+    """Drop a version suffix: the DataCite DOI names the unversioned record."""
+    return re.sub(r"v\d+$", "", arxiv_id.strip())
 
 PASSING_STATUSES = {
     "verified_official_bibtex",
@@ -105,6 +114,54 @@ def _has_reviewed_manual_fallback(lock_entry, source_kind: str) -> bool:
     return source_kind in FALLBACK_SOURCE_KINDS and bool(str(lock_entry.bibtex.get("fallback_reason") or "").strip())
 
 
+# Venues whose papers normally carry no publisher DOI.
+DOI_LESS_VENUE_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("OpenReview", ("openreview.net", "openreview")),
+    ("ICLR", ("learning representations", "iclr")),
+    ("PMLR", ("proceedings.mlr.press", "pmlr", "proceedings of machine learning research")),
+    ("NeurIPS", ("proceedings.neurips.cc", "neural information processing systems", "neurips")),
+    ("JMLR", ("jmlr.org", "journal of machine learning research", "jmlr")),
+)
+
+
+def _doi_not_expected_note(lock_entry, bib_entry: dict) -> AuditIssue | None:
+    """Return an accepted note when the entry's venue issues no publisher DOI."""
+    arxiv_id = lock_entry_arxiv_id(lock_entry) or arxiv_id_from_bib_fields(bib_entry)
+    record = lock_entry.record
+    venue_text = " ".join(
+        str(value or "")
+        for value in (
+            record.get("venue"),
+            record.get("url"),
+            bib_entry.get("booktitle"),
+            bib_entry.get("journal"),
+            bib_entry.get("publisher"),
+            bib_entry.get("url"),
+        )
+    ).lower()
+    venue_label = next(
+        (label for label, hints in DOI_LESS_VENUE_HINTS if any(hint in venue_text for hint in hints)),
+        None,
+    )
+    if venue_label:
+        return AuditIssue(
+            code="DOI_MISSING",
+            message=f"No DOI; {venue_label} papers normally have no publisher DOI.",
+            severity="warning",
+            citation_key=lock_entry.citation_key,
+            evidence=[venue_label],
+        )
+    if arxiv_id:
+        return AuditIssue(
+            code="DOI_MISSING",
+            message="No publisher DOI for an arXiv preprint; the arXiv DataCite DOI can be added if wanted.",
+            severity="warning",
+            citation_key=lock_entry.citation_key,
+            evidence=[f"10.48550/arXiv.{normalize_arxiv_base(arxiv_id)}"],
+        )
+    return None
+
+
 def _has_verified_doi_absence(lock_entry, source_kind: str) -> bool:
     if lock_entry.status not in PASSING_STATUSES:
         return False
@@ -121,6 +178,11 @@ def audit_bibliography_result(bib_text: str, lockfile: Lockfile, submission: boo
     audit_policy = lockfile.audit_policy or {}
     allow_manual_fallback = bool(audit_policy.get("allow_manual_fallback", True))
     allow_arxiv_fallback = bool(audit_policy.get("allow_arxiv_fallback", True))
+    # DOI_MISSING is a warning, and is not raised at all for preprints and
+    # venues that issue no DOIs, unless the policy requires a DOI on every
+    # entry; then it is a warning outside and blocking inside submission mode.
+    require_doi = bool(audit_policy.get("require_doi", False))
+    doi_missing_severity = "blocking" if require_doi and submission else "warning"
     bib_entries = parse_bibtex_file(bib_text)
     raw_entries = {}
     for raw in split_bibtex_entries(bib_text):
@@ -256,10 +318,11 @@ def audit_bibliography_result(bib_text: str, lockfile: Lockfile, submission: boo
                         )
                     )
 
+        metadata_issues: list[AuditIssue] = []
         expected_title = lock_entry.record.get("title")
         actual_title = bib_entry.get("title")
         if expected_title and actual_title and normalize_title(expected_title) != normalize_title(actual_title):
-            issues.append(
+            metadata_issues.append(
                 AuditIssue(
                     code="TITLE_MISMATCH",
                     message="BibTeX title does not match lockfile record title.",
@@ -272,7 +335,7 @@ def audit_bibliography_result(bib_text: str, lockfile: Lockfile, submission: boo
         expected_year = lock_entry.record.get("year")
         actual_year = bib_entry.get("year")
         if expected_year and actual_year and str(expected_year) != str(actual_year):
-            issues.append(
+            metadata_issues.append(
                 AuditIssue(
                     code="YEAR_MISMATCH",
                     message="BibTeX year does not match lockfile record year.",
@@ -288,7 +351,7 @@ def audit_bibliography_result(bib_text: str, lockfile: Lockfile, submission: boo
             expected_first = str(expected_authors[0])
             actual_first = actual_author.split(" and ")[0]
             if not _same_author_name(expected_first, actual_first):
-                issues.append(
+                metadata_issues.append(
                     AuditIssue(
                         code="AUTHOR_MISMATCH",
                         message="BibTeX first author does not match lockfile record first author.",
@@ -297,6 +360,23 @@ def audit_bibliography_result(bib_text: str, lockfile: Lockfile, submission: boo
                         evidence=[actual_author.split(" and ")[0], str(expected_authors[0])],
                     )
                 )
+
+        if metadata_issues and is_starter_lock_entry(lock_entry):
+            # The lock entry is only a bootstrap copy of an earlier .bib, not
+            # an authority record, so the difference says the copy is stale,
+            # not that the bibliography is wrong. The entry already blocks
+            # through NON_PASSING_STATUS until it is resolved.
+            issues.append(
+                AuditIssue(
+                    code="STARTER_LOCK_STALE",
+                    message="Starter lock entry is an outdated bootstrap copy of the BibTeX entry; refresh it with paper-audit or bootstrap-lock.",
+                    severity="warning",
+                    citation_key=citation_key,
+                    evidence=[issue.code for issue in metadata_issues],
+                )
+            )
+        else:
+            issues.extend(metadata_issues)
 
         if source_kind in FALLBACK_SOURCE_KINDS and not lock_entry.bibtex.get("fallback_reason"):
             issues.append(
@@ -334,11 +414,14 @@ def audit_bibliography_result(bib_text: str, lockfile: Lockfile, submission: boo
             doi_missing_issue = AuditIssue(
                 code="DOI_MISSING",
                 message="Lockfile record has no DOI.",
-                severity="warning",
+                severity=doi_missing_severity,
                 citation_key=citation_key,
             )
-            if _has_verified_doi_absence(lock_entry, source_kind):
+            doi_less_note = None if require_doi else _doi_not_expected_note(lock_entry, bib_entry)
+            if not require_doi and _has_verified_doi_absence(lock_entry, source_kind):
                 accepted_provenance_notes.append(doi_missing_issue)
+            elif doi_less_note is not None:
+                accepted_provenance_notes.append(doi_less_note)
             else:
                 issues.append(doi_missing_issue)
         elif not bib_entry.get("doi"):
