@@ -7,6 +7,7 @@ from urllib.request import Request, urlopen
 import json
 
 from refgate.auth import semantic_scholar_api_key
+from refgate.adapters.base import fetch_with_retry
 from refgate.models import AuthorityRecord, CandidateRecord, PaperQuery
 from refgate.resolver import normalize_title
 
@@ -14,14 +15,18 @@ from refgate.resolver import normalize_title
 S2_API_URL = "https://api.semanticscholar.org/graph/v1/paper/search"
 
 
-def _url_fetcher(url: str) -> str:
+def _fetch_once(url: str) -> str:
     headers = {}
     configured_value = semantic_scholar_api_key()
     if configured_value:
         headers["x-api-key"] = configured_value
     request = Request(url, headers=headers)
-    with urlopen(request, timeout=20) as response:
+    with urlopen(request, timeout=30) as response:
         return response.read().decode("utf-8")
+
+
+def _url_fetcher(url: str) -> str:
+    return fetch_with_retry(lambda: _fetch_once(url))
 
 
 def _candidate_from_paper(paper: dict[str, Any]) -> CandidateRecord:

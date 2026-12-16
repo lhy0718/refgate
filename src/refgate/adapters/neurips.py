@@ -8,13 +8,17 @@ import re
 from refgate.models import AuthorityRecord, BibtexRecord, CandidateRecord, PaperQuery
 from refgate.resolver import normalize_title
 
-from .base import ExportEndpoint
+from .base import ExportEndpoint, fetch_with_retry
 from .official_html import find_bibtex_endpoint, official_authority, official_bibtex_record, official_candidate
 
 
-def _url_fetcher(url: str) -> str:
-    with urlopen(url, timeout=20) as response:
+def _fetch_once(url: str) -> str:
+    with urlopen(url, timeout=30) as response:
         return response.read().decode("utf-8")
+
+
+def _url_fetcher(url: str) -> str:
+    return fetch_with_retry(lambda: _fetch_once(url))
 
 
 def candidate_from_neurips_html(url: str, html: str) -> CandidateRecord:

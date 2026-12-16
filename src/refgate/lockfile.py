@@ -8,6 +8,23 @@ from .bibtex import normalize_bibtex_fields, parse_bibtex_entry, rekey_bibtex_en
 from .models import BibtexRecord, LockEntry, Lockfile, ResolverDecision
 
 
+STARTER_STATUS = "missing_bibtex_provenance"
+STARTER_AUTHORITY_SOURCE = "unverified_bibtex"
+
+
+def is_starter_lock_entry(entry: LockEntry) -> bool:
+    """True for an entry that is still a bootstrap copy of the BibTeX file.
+
+    Such an entry holds no authority evidence of its own, so a difference
+    between it and the current BibTeX only means the starter lock is stale.
+    """
+    return (
+        entry.status == STARTER_STATUS
+        and str(entry.authority.get("source") or "") == STARTER_AUTHORITY_SOURCE
+        and str(entry.bibtex.get("source_kind") or "unknown") == "unknown"
+    )
+
+
 def short_title(title: str) -> str:
     return title.split(":", 1)[0].strip() or title[:40].strip()
 
@@ -96,10 +113,27 @@ def build_lock_entry(
     )
 
 
-def load_lockfile(path: str | Path) -> Lockfile:
+class LockfileNotFoundError(FileNotFoundError):
+    """Raised when a command that reads a lockfile is given a path that does not exist."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = str(path)
+        super().__init__(f"Refgate lockfile not found: {self.path}")
+
+
+def load_lockfile(path: str | Path, *, missing_ok: bool = False) -> Lockfile:
+    """Load a lockfile.
+
+    A missing path is an error by default: a read-only command that treated it
+    as an empty lockfile would report ``ok`` after checking nothing. Callers
+    that are about to create the file (for example ``--write-lock`` merges)
+    pass ``missing_ok=True`` to start from an empty lockfile.
+    """
     target = Path(path)
     if not target.exists():
-        return Lockfile(entries=[])
+        if missing_ok:
+            return Lockfile(entries=[])
+        raise LockfileNotFoundError(target)
     return Lockfile.from_dict(json.loads(target.read_text(encoding="utf-8")))
 
 

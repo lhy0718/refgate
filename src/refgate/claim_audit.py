@@ -733,9 +733,34 @@ def render_claim_review_report(path: str | Path) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def audit_tex_bib_consistency(tex_text: str, bib_text: str, submission: bool = False) -> list[AuditIssue]:
+def _nocite_keys(tex_text: str) -> set[str]:
+    keys: set[str] = set()
+    for raw_line in tex_text.splitlines():
+        line = strip_tex_comment(raw_line)
+        for match in re.finditer(r"\\nocite\s*\{([^}]+)\}", line):
+            keys.update(key.strip() for key in re.split(r"[,;\s]+", match.group(1)) if key.strip())
+    return keys
+
+
+def audit_tex_bib_consistency(
+    tex_text: str,
+    bib_text: str,
+    submission: bool = False,
+    *,
+    require_all_cited: bool = False,
+) -> list[AuditIssue]:
+    """Compare manuscript citations with the BibTeX file.
+
+    A cited key missing from the .bib always blocks. An uncited .bib entry is
+    a warning: natbib/biblatex only print cited entries, so it does not reach
+    the paper. It blocks only in submission mode when the lockfile
+    ``audit_policy.require_all_bib_entries_cited`` asks for it (passed here as
+    ``require_all_cited``). ``\\nocite`` keys count as cited, and
+    ``\\nocite{*}`` cites every entry.
+    """
     issues: list[AuditIssue] = []
     cited_keys = extract_citation_keys(tex_text)
+    nocite_keys = _nocite_keys(tex_text)
     bib_keys = set(parse_bibtex_file(bib_text))
 
     for key in sorted(cited_keys - bib_keys):
@@ -748,12 +773,15 @@ def audit_tex_bib_consistency(tex_text: str, bib_text: str, submission: bool = F
             )
         )
 
-    for key in sorted(bib_keys - cited_keys):
+    if "*" in nocite_keys:
+        return issues
+    uncited_severity = "blocking" if submission and require_all_cited else "warning"
+    for key in sorted(bib_keys - cited_keys - nocite_keys):
         issues.append(
             AuditIssue(
                 code="BIB_ENTRY_NOT_CITED",
                 message="BibTeX entry is not cited in the manuscript.",
-                severity="blocking" if submission else "warning",
+                severity=uncited_severity,
                 citation_key=key,
             )
         )

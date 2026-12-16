@@ -219,7 +219,11 @@ For multi-file manuscripts, the `--tex` root may include other files with
 `\input{...}` or `\include{...}`. Refgate resolves those paths relative to the
 root TeX directory, adds `.tex` when omitted, and records source-file/line hints
 in generated claim rows. Missing includes block submission mode and warn in
-non-submission mode.
+non-submission mode; the issue names the missing path and the including
+`file:line`. An include whose argument is a macro or macro parameter, such as
+`\IfFileExists{#1}{\input{#1}}{...}` inside a `\newcommand` body or
+`\input{\figdir/plot}`, is not a file Refgate can follow: it is reported as a
+`TEX_INCLUDE_UNRESOLVABLE` warning and never blocks.
 For standalone roots that do not include each other, repeat `--extra-tex` on
 `paper-audit` or `claim-stubs`, for example
 `paper-audit --tex paper/main.tex --extra-tex paper/supplementary.tex ...`.
@@ -278,6 +282,34 @@ lockfile canonical BibTeX text. It is network-free, JSON-first, dry-run by
 default, and refuses to synthesize entries when the lockfile lacks canonical
 BibTeX text. Written output preserves a blank line between BibTeX entries so
 agents can review the candidate file before in-place replacement.
+Severity of bibliography hygiene checks:
+
+- `BIB_ENTRY_NOT_CITED` is a warning, also with `--submission`: natbib and
+  biblatex print only cited entries, and `\nocite{key}` / `\nocite{*}` count as
+  citations. Set `audit_policy.require_all_bib_entries_cited` to `true` in the
+  lockfile to make uncited entries block in submission mode.
+- `DOI_MISSING` is a warning. It is moved to the accepted provenance notes for
+  arXiv preprints (the note suggests the arXiv DataCite DOI
+  `10.48550/arXiv.<id>`) and for venues that issue no publisher DOI
+  (OpenReview/ICLR, PMLR, NeurIPS proceedings, JMLR). Set
+  `audit_policy.require_doi` to `true` to warn on every entry without a DOI and
+  block on it in submission mode.
+
+Starter lockfiles are bootstrap copies of the `.bib`. When `paper-audit` runs
+against an existing lockfile, it first refreshes the entries that are still
+starter copies (status `missing_bibtex_provenance`, authority
+`unverified_bibtex`): edited `.bib` entries are re-copied, new `.bib` entries
+get starter entries, and starter entries whose `.bib` entry was removed are
+dropped. The changes are listed under `data.created.starter_lock_refresh`.
+Entries with resolved provenance are never rewritten, so their title, year and
+author mismatches still block. `audit-bib` and `audit` do not write the lock;
+for a stale starter entry they report a `STARTER_LOCK_STALE` warning instead of
+`TITLE_MISMATCH`/`YEAR_MISMATCH`/`AUTHOR_MISMATCH`.
+
+Commands that read a lockfile fail with `LOCKFILE_NOT_FOUND` (`ok: false`)
+when the `--lock` path does not exist, instead of treating it as an empty
+lockfile. `--write-lock` targets may still be new files.
+
 `paper-audit --submission` emits `ARXIV_OFFICIAL_RECORD_MONITOR_REQUIRED`
 for verified arXiv fallback entries so they do not silently pass when an
 official venue record may exist.
@@ -286,6 +318,14 @@ Use `monitor-official-records` on a lockfile to find arXiv fallback or
 official-record-pending rows and generate targeted official-source
 `reference-check` commands. It is network-free by default; add `--live` only
 when you want Refgate to run those checks against opt-in live sources.
+Starter-lock entries that carry a preprint identifier (an arXiv `eprint`, an
+arxiv.org URL, a `10.48550/arXiv.*` DOI, or an `arXiv preprint arXiv:<id>`
+venue string) are monitored too. The plan reports `entry_count`,
+`monitor_count`, `skipped_count` and `unverified_skipped_count`; unverified
+starter entries that could not be monitored produce an
+`OFFICIAL_MONITOR_ENTRIES_NOT_CHECKED` warning, and a run that checks no entry
+while unverified entries exist returns `ok: false` with
+`OFFICIAL_MONITOR_NOTHING_CHECKED`.
 The monitor also emits Google Scholar discovery links and a
 `scholar-official-bridge` command. Scholar is discovery-only: use `--live-scholar`
 or saved Scholar result HTML to find official venue/publisher URLs, then let
@@ -341,7 +381,12 @@ remain `needs_review`; only `--allow-checked` promotes non-weak evidence to
 ## Local Auth Setup
 
 Live discovery can run without local auth values when the upstream service
-allows anonymous requests. For more stable local use, configure values outside
+allows anonymous requests. Each live request retries timeouts, dropped
+connections, HTTP 429 and 5xx a bounded number of times with exponential
+backoff (honoring `Retry-After`); export.arxiv.org gets a 45 s timeout and a
+3 s base backoff. `discover --source arxiv --arxiv-id ID` and
+`discover --source crossref|openalex --doi DOI` work without `--title`.
+For more stable local use, configure values outside
 the repository:
 
 ```bash

@@ -29,7 +29,7 @@ from .live_smoke import (
     run_live_smoke_suite,
     run_live_smoke_suite_items,
 )
-from .lockfile import build_lock_entry, load_lockfile, merge_lock_entry, write_lockfile
+from .lockfile import LockfileNotFoundError, build_lock_entry, load_lockfile, merge_lock_entry, write_lockfile
 from .models import AuditIssue, AuthorityRecord, BibtexRecord, CandidateRecord, Lockfile, PaperQuery, ResolverDecision
 from .next_actions import (
     build_next_actions_result,
@@ -163,6 +163,11 @@ def summarize_issue_dicts(issues: list[dict[str, Any]], *, sample_limit: int = 1
         citation_key = issue.get("citation_key")
         if citation_key and citation_key not in summary["citation_key_sample"]:
             summary["citation_key_sample"].append(citation_key)
+        elif not citation_key and issue.get("evidence"):
+            evidence = " | ".join(str(item) for item in issue["evidence"])
+            samples = summary.setdefault("evidence_sample", [])
+            if evidence not in samples and len(samples) < sample_limit:
+                samples.append(evidence)
     for summary in summaries.values():
         keys = summary["citation_key_sample"]
         summary["omitted_citation_key_count"] = max(0, len(keys) - sample_limit)
@@ -170,17 +175,25 @@ def summarize_issue_dicts(issues: list[dict[str, Any]], *, sample_limit: int = 1
     return list(summaries.values())
 
 
-def load_query_from_args(args: argparse.Namespace) -> PaperQuery:
+def load_query_from_args(args: argparse.Namespace, *, identifier_fields: tuple[str, ...] = ()) -> PaperQuery:
+    """Build a PaperQuery from --query or the individual CLI fields.
+
+    ``identifier_fields`` names the identifiers (``doi``, ``arxiv_id``) the
+    caller can look up on their own; when one of them is given, --title is
+    optional.
+    """
     if getattr(args, "query", None):
         return PaperQuery.from_dict(load_json(args.query))
-    if not getattr(args, "title", None):
-        raise ValueError("--title or --query is required")
+    has_identifier = any(getattr(args, name, None) for name in identifier_fields)
+    if not getattr(args, "title", None) and not has_identifier:
+        flags = ["--title", "--query", *(f"--{name.replace('_', '-')}" for name in identifier_fields)]
+        raise ValueError(f"{', '.join(flags[:-1])} or {flags[-1]} is required")
     authors = []
     for item in getattr(args, "author", []) or []:
         authors.extend(part.strip() for part in item.split(",") if part.strip())
     return PaperQuery(
         query_id=getattr(args, "query_id", None) or getattr(args, "citation_key", None) or "query",
-        title=args.title,
+        title=getattr(args, "title", None) or "",
         authors=authors,
         year=getattr(args, "year", None),
         doi=getattr(args, "doi", None),
@@ -222,11 +235,11 @@ def cmd_discover(args: argparse.Namespace) -> int:
     candidates: list[CandidateRecord] = []
     try:
         if args.fixture:
-            query = load_query_from_args(args)
+            query = load_query_from_args(args, identifier_fields=("doi", "arxiv_id"))
             fixture_data = load_json(args.fixture)
             candidates = [CandidateRecord.from_dict(item) for item in fixture_data]
         elif args.source == "arxiv":
-            query = load_query_from_args(args)
+            query = load_query_from_args(args, identifier_fields=("arxiv_id",))
             if not args.live:
                 write_json(envelope("network_disabled", blocking_issues=[{"code": "LIVE_MODE_REQUIRED", "message": "arXiv discovery requires --live or --fixture."}]))
                 return 1
@@ -280,7 +293,10 @@ def cmd_discover(args: argparse.Namespace) -> int:
                 write_json(envelope("discovery_input_missing", blocking_issues=[{"code": "DISCOVERY_INPUT_MISSING", "message": f"{args.source} discovery requires --url with --fixture-html or --live."}]))
                 return 1
         elif args.source in {"crossref", "semantic_scholar", "openalex"}:
-            query = load_query_from_args(args)
+            # Crossref and OpenAlex look a DOI up directly; Semantic Scholar
+            # here only searches by title.
+            identifiers = ("doi",) if args.source in {"crossref", "openalex"} else ()
+            query = load_query_from_args(args, identifier_fields=identifiers)
             if not args.live:
                 write_json(envelope("network_disabled", blocking_issues=[{"code": "LIVE_MODE_REQUIRED", "message": f"{args.source} discovery requires --live or --fixture."}]))
                 return 1
@@ -390,7 +406,7 @@ def cmd_fetch_bibtex(args: argparse.Namespace) -> int:
                 decision_trace=["lock entry built from fetch-bibtex inputs"],
             )
         lock_entry = build_lock_entry(decision, bibtex, citation_key=args.citation_key, fallback_reason=args.fallback_reason)
-        lockfile = merge_lock_entry(load_lockfile(args.write_lock), lock_entry)
+        lockfile = merge_lock_entry(load_lockfile(args.write_lock, missing_ok=True), lock_entry)
         write_lockfile(lockfile, args.write_lock)
         data["lock_path"] = args.write_lock
         data["lock_entry"] = lock_entry.to_dict()
@@ -704,7 +720,14 @@ def cmd_audit(args: argparse.Namespace) -> int:
             submission=args.submission,
         )
         issues.extend(tex_document.issues)
-        issues.extend(audit_tex_bib_consistency(tex_document.combined_text, bib_text, submission=args.submission))
+        issues.extend(
+            audit_tex_bib_consistency(
+                tex_document.combined_text,
+                bib_text,
+                submission=args.submission,
+                require_all_cited=bool((lockfile.audit_policy or {}).get("require_all_bib_entries_cited", False)),
+            )
+        )
     if args.claims:
         issues.extend(audit_claims_table(args.claims, submission=args.submission))
     elif args.submission:
@@ -931,6 +954,7 @@ def cmd_monitor_official_records(args: argparse.Namespace) -> int:
                 "reference_check": result["reference_check"],
             },
             blocking_issues=result["blocking_issues"],
+            warnings=result.get("warnings", []),
             next_actions=result["next_actions"],
         )
     )
@@ -1909,4 +1933,29 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except LockfileNotFoundError as exc:
+        write_json(
+            envelope(
+                "lockfile_not_found",
+                blocking_issues=[
+                    {
+                        "code": "LOCKFILE_NOT_FOUND",
+                        "message": "The lockfile path does not exist; nothing was checked.",
+                        "evidence": [exc.path],
+                    }
+                ],
+                next_actions=[
+                    {
+                        "code": "CHECK_LOCKFILE_PATH",
+                        "kind": "fix_input",
+                        "message": "Pass an existing --lock path, or create a starter lock with paper-audit or bootstrap-lock.",
+                        "network_required": False,
+                        "writes_files": False,
+                        "requires_review": True,
+                    }
+                ],
+            )
+        )
+        return 1

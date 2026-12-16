@@ -13,9 +13,17 @@ from refgate.bibtex import sha256_text
 from refgate.models import AuthorityRecord, BibtexRecord, CandidateRecord, PaperQuery
 from refgate.resolver import normalize_author, normalize_title
 
+from .base import fetch_with_retry
+
 
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
+# export.arxiv.org is slow and rate-limited: give each request more time than
+# the other adapters, and back off at least the 3 s arXiv asks for between
+# calls before retrying a timeout, a dropped connection, 429 or 5xx.
+ARXIV_TIMEOUT_SECONDS = 45
+ARXIV_RETRY_ATTEMPTS = 3
+ARXIV_RETRY_BACKOFF_SECONDS = 3.0
 
 
 def normalize_arxiv_id(value: str) -> tuple[str, str | None]:
@@ -58,9 +66,17 @@ def _default_citation_key(candidate: CandidateRecord) -> str:
     return f"{first_author_part}{year}{title_part or 'preprint'}"
 
 
-def _url_fetcher(url: str) -> str:
-    with urlopen(url, timeout=20) as response:
+def _fetch_once(url: str) -> str:
+    with urlopen(url, timeout=ARXIV_TIMEOUT_SECONDS) as response:
         return response.read().decode("utf-8")
+
+
+def _url_fetcher(url: str) -> str:
+    return fetch_with_retry(
+        lambda: _fetch_once(url),
+        attempts=ARXIV_RETRY_ATTEMPTS,
+        backoff_seconds=ARXIV_RETRY_BACKOFF_SECONDS,
+    )
 
 
 @dataclass

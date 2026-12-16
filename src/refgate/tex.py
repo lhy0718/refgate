@@ -40,15 +40,31 @@ def strip_tex_comment(line: str) -> str:
     return line
 
 
-def _include_targets(text: str) -> list[str]:
-    targets: list[str] = []
-    for raw_line in text.splitlines():
+@dataclass(frozen=True)
+class IncludeTarget:
+    target: str
+    line: int
+
+
+def _include_targets(text: str) -> list[IncludeTarget]:
+    targets: list[IncludeTarget] = []
+    for line_number, raw_line in enumerate(text.splitlines(), start=1):
         line = strip_tex_comment(raw_line)
         for match in re.finditer(r"\\(?:input|include)\s*\{([^{}]+)\}", line):
             target = match.group(1).strip()
             if target:
-                targets.append(target)
+                targets.append(IncludeTarget(target=target, line=line_number))
     return targets
+
+
+def is_dynamic_include_target(target: str) -> bool:
+    """True when the include path is only known at TeX run time.
+
+    ``\\input{#1}`` inside a macro definition, or ``\\input{\\figdir/x}``,
+    names a macro parameter or another macro; no file of that literal name
+    exists or is meant to.
+    """
+    return "#" in target or "\\" in target
 
 
 def _resolve_include(root_dir: Path, target: str) -> Path:
@@ -82,7 +98,7 @@ def load_tex_document(
         except ValueError:
             return str(path)
 
-    def visit(path: Path, depth: int) -> None:
+    def visit(path: Path, depth: int, included_from: str | None = None) -> None:
         resolved = path.resolve(strict=False)
         if depth > max_depth:
             issues.append(
@@ -107,12 +123,16 @@ def load_tex_document(
         if resolved in visited:
             return
         if not path.exists():
+            evidence = [display(path)]
+            if included_from:
+                evidence.append(f"included from {included_from}")
             issues.append(
                 AuditIssue(
                     code="TEX_INCLUDE_MISSING",
-                    message="Referenced TeX include file is missing.",
+                    message=f"Referenced TeX include file is missing: {display(path)}"
+                    + (f" (included from {included_from})." if included_from else "."),
                     severity=severity(),
-                    evidence=[display(path)],
+                    evidence=evidence,
                 )
             )
             return
@@ -120,8 +140,22 @@ def load_tex_document(
         visiting.add(resolved)
         text = path.read_text(encoding="utf-8")
         sources.append(TexSource(path=path, display_path=display(path), text=text))
-        for target in _include_targets(text):
-            visit(_resolve_include(root_dir, target), depth + 1)
+        source_display = display(path)
+        for include in _include_targets(text):
+            location = f"{source_display}:{include.line}"
+            if is_dynamic_include_target(include.target):
+                # Not a file reference Refgate can follow; the file it names at
+                # TeX run time is reported by LaTeX itself if it is missing.
+                issues.append(
+                    AuditIssue(
+                        code="TEX_INCLUDE_UNRESOLVABLE",
+                        message=f"TeX include argument {{{include.target}}} at {location} uses a macro or macro parameter and was not followed.",
+                        severity="warning",
+                        evidence=[include.target, location],
+                    )
+                )
+                continue
+            visit(_resolve_include(root_dir, include.target), depth + 1, included_from=location)
         visiting.remove(resolved)
         visited.add(resolved)
 

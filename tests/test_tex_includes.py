@@ -181,14 +181,15 @@ def test_paper_audit_uses_citation_union_from_standalone_tex_roots(tmp_path, cap
     combined_exit, combined = run_audit("combined", include_supplementary=True)
     main_only_exit, main_only = run_audit("main-only", include_supplementary=False)
 
+    # Uncited entries are warnings by default, even in submission mode.
     combined_uncited = {
         issue.get("citation_key")
-        for issue in combined["blocking_issues"]
+        for issue in combined["warnings"]
         if issue["code"] == "BIB_ENTRY_NOT_CITED"
     }
     main_only_uncited = {
         issue.get("citation_key")
-        for issue in main_only["blocking_issues"]
+        for issue in main_only["warnings"]
         if issue["code"] == "BIB_ENTRY_NOT_CITED"
     }
     assert combined_exit == 1
