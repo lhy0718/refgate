@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, ClassVar
 from urllib.request import urlopen
 
 from refgate.models import AuthorityRecord, BibtexRecord, CandidateRecord, PaperQuery
@@ -45,6 +45,8 @@ def iclr_record_url(url: str) -> str:
 @dataclass
 class IclrAdapter:
     fetcher: Callable[[str], str] = _url_fetcher
+    # Discovery reads record URLs on this site only; there is no title search.
+    url_domains: ClassVar[tuple[str, ...]] = ("iclr.cc",)
 
     name: str = "iclr"
     role: str = "both"

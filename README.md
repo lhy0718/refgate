@@ -326,6 +326,16 @@ starter entries that could not be monitored produce an
 `OFFICIAL_MONITOR_ENTRIES_NOT_CHECKED` warning, and a run that checks no entry
 while unverified entries exist returns `ok: false` with
 `OFFICIAL_MONITOR_NOTHING_CHECKED`.
+Official venue sources (`pmlr`, `neurips`, `iclr`, `openreview`, `acm`, and the
+other publisher adapters) read only a record URL on their own site and cannot
+search by title. When the lock entry has no such URL they make no request, and
+`reference-check`/`monitor-official-records` report
+`REFERENCE_LIVE_LOOKUP_NOT_RUN` (blocking, with the source and reason) instead
+of `NO_CANDIDATES`; `NO_CANDIDATES` now means a source really searched and
+found nothing. `live_lookup_summary` counts searched, not-run and failed
+lookups per source, and the monitor adds an `OFFICIAL_MONITOR_LOOKUPS_NOT_RUN`
+warning. Use `crossref`, `arxiv`, or `scholar-official-bridge` to find the
+official record URL first.
 The monitor also emits Google Scholar discovery links and a
 `scholar-official-bridge` command. Scholar is discovery-only: use `--live-scholar`
 or saved Scholar result HTML to find official venue/publisher URLs, then let

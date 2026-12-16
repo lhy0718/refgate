@@ -303,11 +303,28 @@ def run_official_monitor(
         )
         blocking.extend(reference_check["blocking_issues"])
         next_actions = reference_check.get("next_actions", [])
+        not_run = [issue for issue in reference_check["blocking_issues"] if issue.get("code") == "REFERENCE_LIVE_LOOKUP_NOT_RUN"]
+        not_run_keys = sorted({issue.get("citation_key", "") for issue in not_run})
+        if not_run:
+            sources_not_run = sorted({issue.get("source", "") for issue in not_run})
+            warnings.append(
+                {
+                    "code": "OFFICIAL_MONITOR_LOOKUPS_NOT_RUN",
+                    "message": (
+                        f"{len(not_run)} source lookups for {len(not_run_keys)} of {plan['monitor_count']} monitored "
+                        f"entries made no request ({', '.join(sources_not_run)}): these sources need an official "
+                        "record URL and cannot search by title, so no published version was looked for."
+                    ),
+                    "count": len(not_run),
+                    "citation_key_sample": not_run_keys[:10],
+                }
+            )
     return {
         "ok": not blocking,
         "plan": plan,
         "reference_check": reference_check,
         "blocking_issues": blocking,
         "warnings": warnings,
+        "live_lookup_summary": reference_check.get("live_lookup_summary") if reference_check else None,
         "next_actions": next_actions,
     }

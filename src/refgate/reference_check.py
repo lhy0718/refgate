@@ -10,7 +10,7 @@ from .adapters.base import default_fetcher
 from .adapters.official_html import official_bibtex_record
 from .assist import query_from_lock_entry, recommended_sources
 from .bibtex import normalize_bibtex_fields, parse_bibtex_entry, sha256_text
-from .live_smoke import adapter_for_source, cached_fetcher, run_live_smoke
+from .live_smoke import adapter_for_source, cached_fetcher, default_adapter_for_source, run_live_smoke
 from .lockfile import build_lock_entry, load_lockfile, merge_lock_entry, write_lockfile
 from .models import BibtexRecord, CandidateRecord
 from .resolver import normalize_title, resolve
@@ -31,6 +31,53 @@ def _load_candidates(path: Path) -> list[CandidateRecord]:
         else:
             data = [data]
     return [CandidateRecord.from_dict(item) for item in data]
+
+
+def _source_url_domains(source: str) -> tuple[str, ...]:
+    try:
+        adapter = default_adapter_for_source(source)
+    except ValueError:
+        return ()
+    return tuple(getattr(adapter, "url_domains", ()) or ())
+
+
+def _lookup_not_run_issue(source: str, citation_key: str) -> dict[str, Any]:
+    """Issue for a live source that made no request for this reference.
+
+    Official venue adapters (pmlr, neurips, iclr, openreview, acm, ...) only
+    read a record URL on their own site; they have no title search. With no
+    such URL in the lock entry they return nothing without a request, which
+    must not read as "searched, no published version found".
+    """
+    domains = _source_url_domains(source)
+    if domains:
+        reason = (
+            f"{source} only reads record URLs on {', '.join(domains)} and has no title search; "
+            "the lock entry has no such URL, so no request was made."
+        )
+    else:
+        reason = f"{source} made no request for this reference (no lookup input it can use)."
+    return {
+        "code": "REFERENCE_LIVE_LOOKUP_NOT_RUN",
+        "message": f"{source} live lookup did not run for this reference.",
+        "citation_key": citation_key,
+        "source": source,
+        "reason": reason,
+        "evidence": [reason],
+    }
+
+
+def _live_lookup_summary(rows: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    """Per-source counts of references searched, not run, failed and matched."""
+    summary: dict[str, dict[str, int]] = {}
+    for row in rows:
+        for result in row.get("live_results", []):
+            counts = summary.setdefault(result["source"], {"searched": 0, "not_run": 0, "failed": 0, "with_candidates": 0})
+            status = result.get("lookup_status", "searched")
+            counts[status] = counts.get(status, 0) + 1
+            if result.get("candidate_count"):
+                counts["with_candidates"] += 1
+    return summary
 
 
 def _candidate_file(candidate_dir: Path, citation_key: str) -> Path | None:
@@ -532,6 +579,41 @@ def build_reference_check_next_actions(
                     ),
                 }
             )
+        elif issue.get("code") == "REFERENCE_LIVE_LOOKUP_NOT_RUN":
+            actions.append(
+                {
+                    "code": "PROVIDE_OFFICIAL_RECORD_URL",
+                    "kind": "reference_candidate_input",
+                    "requires_review": True,
+                    "writes_files": True,
+                    "network_required": False,
+                    "message": (
+                        f"{issue.get('source', 'This source')} cannot search by title. Find the official record "
+                        "(for example with scholar-official-bridge), then add its URL to the lock entry, save its "
+                        "HTML for --fixture-html-dir, or add a reviewed candidate file."
+                    ),
+                    "citation_key": citation_key,
+                    "source": issue.get("source"),
+                    "reason": issue.get("reason"),
+                    "candidate_file": str(candidate_root / f"{citation_key}.json") if citation_key else str(candidate_root),
+                    "command": _reference_check_rerun_command(
+                        lock_path=lock_path,
+                        candidate_dir=candidate_dir or "REFERENCE_CANDIDATES_DIR",
+                        bibtex_dir=bibtex_dir,
+                        official_bibtex_dir=official_bibtex_dir,
+                        fixture_html_dir=fixture_html_dir,
+                        live=live,
+                        sources=sources,
+                        cache_root=cache_root,
+                        prefer_cache=prefer_cache,
+                        write_lock=write_lock,
+                        fallback_reason=fallback_reason,
+                        max_entries=max_entries,
+                        fetch_official_bibtex=fetch_official_bibtex,
+                        citation_keys=citation_keys,
+                    ),
+                }
+            )
         elif issue.get("code") in {"LOW_CONFIDENCE", "OFFICIAL_RECORD_PENDING"}:
             actions.append(
                 {
@@ -956,23 +1038,31 @@ def run_reference_check(
                             "error": f"{exc.__class__.__name__}: {exc}",
                         }
                     )
+                    live_results[-1]["lookup_status"] = "failed"
                     live_lookup_failures.append(
                         {
                             "code": "REFERENCE_LIVE_LOOKUP_FAILED",
                             "message": f"{source} live lookup failed for this reference.",
                             "citation_key": entry.citation_key,
+                            "source": source,
                             "evidence": [f"{exc.__class__.__name__}: {exc}"],
                         }
                     )
                     continue
+                # Every fetch, live or from cache, leaves a cache path. No
+                # candidates and no path means the adapter never fetched.
+                not_run = not result["candidate_count"] and not result.get("cache_paths")
                 live_results.append(
                     {
                         "source": source,
                         "candidate_count": result["candidate_count"],
                         "cache_paths": result["cache_paths"],
                         "ok": result["ok"],
+                        "lookup_status": "not_run" if not_run else "searched",
                     }
                 )
+                if not_run:
+                    live_lookup_failures.append(_lookup_not_run_issue(source, entry.citation_key))
                 candidates.extend(CandidateRecord.from_dict(item) for item in result.get("candidates", []))
 
         decision = resolve(query, candidates)
@@ -997,9 +1087,21 @@ def run_reference_check(
             warnings.extend(live_lookup_failures)
         elif live:
             blocking.extend(live_lookup_failures)
+        nothing_searched = (
+            live
+            and bool(live_results)
+            and not candidates
+            and not any(result.get("lookup_status") == "searched" for result in live_results)
+        )
 
         if not decision.ok:
-            blocking.extend(_issue_with_citation(issue, entry.citation_key) for issue in decision.blocking_issues)
+            decision_issues = decision.blocking_issues
+            if nothing_searched:
+                # No source actually searched: NO_CANDIDATES would claim a
+                # search found nothing. The not-run/failed issues above say
+                # what really happened.
+                decision_issues = [issue for issue in decision_issues if issue.code != "NO_CANDIDATES"]
+            blocking.extend(_issue_with_citation(issue, entry.citation_key) for issue in decision_issues)
             blocking.extend(fixture_html_failures)
             if not candidates and not live_results:
                 if fixture_html_results:
@@ -1194,6 +1296,7 @@ def run_reference_check(
     return {
         "ok": not blocking,
         "lock": str(lock_path),
+        "live_lookup_summary": _live_lookup_summary(rows),
         "write_lock": str(write_lock) if write_lock else None,
         "entry_count": len(lockfile.entries),
         "checked": len(rows),

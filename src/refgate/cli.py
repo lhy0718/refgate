@@ -951,6 +951,7 @@ def cmd_monitor_official_records(args: argparse.Namespace) -> int:
             "official_monitor_complete" if args.live else "official_monitor_ready",
             data={
                 "plan": result["plan"],
+                "live_lookup_summary": result.get("live_lookup_summary"),
                 "reference_check": result["reference_check"],
             },
             blocking_issues=result["blocking_issues"],

@@ -435,3 +435,97 @@ def test_doi_missing_is_not_raised_for_preprints_and_doi_less_venues(tmp_path):
         "epsilon2026pmlr": "blocking",
         "zeta2026journal": "blocking",
     }
+
+
+# Issue: official venue sources that cannot search by title made no request,
+# and the result read as NO_CANDIDATES ("searched, nothing found").
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    import socket
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("test attempted a network connection")
+
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+
+
+@pytest.mark.parametrize("source", ["pmlr", "neurips", "iclr", "openreview"])
+def test_url_only_source_without_record_url_reports_lookup_not_run(tmp_path, capsys, no_network, source):
+    bib = tmp_path / "refs.bib"
+    bib.write_text(PREPRINT_BIB, encoding="utf-8")
+    lock_path = tmp_path / "lock.json"
+    bootstrap_lock_from_bib(bib, lock_path)
+
+    exit_code, payload = run_cli(
+        capsys,
+        [
+            "monitor-official-records",
+            "--lock",
+            str(lock_path),
+            "--source",
+            source,
+            "--cache-root",
+            str(tmp_path / "cache"),
+            "--live",
+            "--no-fetch-official-bibtex",
+            "--json",
+        ],
+    )
+
+    assert exit_code == 1
+    assert payload["ok"] is False
+    codes = [issue["code"] for issue in payload["blocking_issues"]]
+    assert "NO_CANDIDATES" not in codes
+    not_run = [issue for issue in payload["blocking_issues"] if issue["code"] == "REFERENCE_LIVE_LOOKUP_NOT_RUN"]
+    assert sorted(issue["citation_key"] for issue in not_run) == ["alpha2025agents", "beta2025memory", "gamma2025stale"]
+    assert all(issue["source"] == source and "no request was made" in issue["reason"] for issue in not_run)
+    assert payload["data"]["live_lookup_summary"] == {
+        source: {"searched": 0, "not_run": 3, "failed": 0, "with_candidates": 0}
+    }
+    warning_codes = [warning["code"] for warning in payload["warnings"]]
+    assert "OFFICIAL_MONITOR_LOOKUPS_NOT_RUN" in warning_codes
+    assert any(action["code"] == "PROVIDE_OFFICIAL_RECORD_URL" for action in payload["next_actions"])
+
+
+def test_searched_source_with_no_match_still_reports_no_candidates(tmp_path, monkeypatch):
+    from refgate import reference_check
+
+    bib = tmp_path / "refs.bib"
+    bib.write_text(PREPRINT_BIB, encoding="utf-8")
+    lock_path = tmp_path / "lock.json"
+    bootstrap_lock_from_bib(bib, lock_path)
+
+    def searched_nothing_found(source, query, **kwargs):
+        return {"source": source, "candidate_count": 0, "candidates": [], "cache_paths": ["cache/x.json"], "ok": False}
+
+    monkeypatch.setattr(reference_check, "run_live_smoke", searched_nothing_found)
+
+    result = reference_check.run_reference_check(lock_path, live=True, sources=["crossref"], citation_keys=["alpha2025agents"])
+
+    codes = [issue["code"] for issue in result["blocking_issues"]]
+    assert "NO_CANDIDATES" in codes
+    assert "REFERENCE_LIVE_LOOKUP_NOT_RUN" not in codes
+    assert result["live_lookup_summary"]["crossref"]["searched"] == 1
+
+
+def test_failed_lookup_replaces_no_candidates(tmp_path, monkeypatch):
+    from refgate import reference_check
+
+    bib = tmp_path / "refs.bib"
+    bib.write_text(PREPRINT_BIB, encoding="utf-8")
+    lock_path = tmp_path / "lock.json"
+    bootstrap_lock_from_bib(bib, lock_path)
+
+    def forbidden(source, query, **kwargs):
+        raise HTTPError("https://example.invalid", 403, "Forbidden", hdrs=None, fp=None)
+
+    monkeypatch.setattr(reference_check, "run_live_smoke", forbidden)
+
+    result = reference_check.run_reference_check(lock_path, live=True, sources=["openreview"], citation_keys=["alpha2025agents"])
+
+    codes = [issue["code"] for issue in result["blocking_issues"]]
+    assert codes == ["REFERENCE_LIVE_LOOKUP_FAILED"]
+    assert result["live_lookup_summary"]["openreview"] == {"searched": 0, "not_run": 0, "failed": 1, "with_candidates": 0}
